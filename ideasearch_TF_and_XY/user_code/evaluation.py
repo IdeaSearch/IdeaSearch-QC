@@ -3,9 +3,8 @@
 import numpy as np
 from contextlib import redirect_stdout, redirect_stderr
 import io
-import traceback
+import multiprocessing
 import re
-import threading
 
 
 # Global variable to select model type: 'TF' or 'XY'
@@ -215,6 +214,18 @@ def _evaluate_with_timeout(idea_content: str, model_type: str, timeout: float = 
     return round(final_score, 1), info
 
 
+def _send_evaluation(sender, evaluator, idea_content, model_type, timeout):
+    with sender:
+        try:
+            result = evaluator(idea_content, model_type, timeout)
+        except Exception as exc:
+            message = str(exc)
+            if len(message) > 150:
+                message = message[:150] + "..."
+            result = 0.0, f"Unexpected error: {message}"
+        sender.send(result)
+
+
 def evaluate(idea_content: str, model_type: str = None, timeout: float = 240.0):
     """
     Evaluate a quantum circuit ansatz idea using TF or XY Hamiltonian with timeout protection.
@@ -239,32 +250,34 @@ def evaluate(idea_content: str, model_type: str = None, timeout: float = 240.0):
     if model_type not in ['TF', 'XY']:
         return 0.0, f"Invalid model_type: {model_type}. Must be 'TF' or 'XY'"
     
-    # Use threading to implement timeout
-    result = [None]
-    exception = [None]
-    
-    def target():
+    # Samplers run concurrently. Spawn avoids forking a multithreaded process
+    # and keeps Qiskit's stdout redirection local to the individual evaluation.
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    worker = context.Process(
+        target=_send_evaluation,
+        args=(sender, _evaluate_with_timeout, idea_content, model_type, timeout),
+    )
+    with receiver, sender:
+        worker.start()
+        sender.close()
         try:
-            result[0] = _evaluate_with_timeout(idea_content, model_type, timeout)
-        except Exception as e:
-            exception[0] = e
-    
-    thread = threading.Thread(target=target)
-    thread.daemon = True
-    thread.start()
-    thread.join(timeout)
-    
-    if thread.is_alive():
-        # Thread is still running, timeout occurred
-        return 0.0, f"Evaluation timeout (>{timeout}s)"
-    
-    if exception[0] is not None:
-        error_msg = str(exception[0])
-        if len(error_msg) > 150:
-            error_msg = error_msg[:150] + "..."
-        return 0.0, f"Unexpected error: {error_msg}"
-    
-    return result[0] if result[0] is not None else (0.0, "Unknown error")
+            if not receiver.poll(timeout):
+                return 0.0, f"Evaluation timeout (>{timeout}s)"
+            try:
+                result = receiver.recv()
+            except EOFError:
+                return 0.0, "Evaluation worker exited without a result"
+            worker.join(1)
+            return result
+        finally:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(1)
+                if worker.is_alive():
+                    worker.kill()
+            worker.join()
+            worker.close()
 
 
 # For backward compatibility and testing
