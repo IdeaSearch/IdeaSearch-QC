@@ -193,17 +193,23 @@ def _get_ground_state(lamb: float = 0.0, nsite_root: int = 3, n_qubit: int = 1, 
         if cache_dir is None:
             cache_dir = pathlib.Path(__file__).parent / "ground_states"
         cache_dir.mkdir(exist_ok=True)
-        # Use a consistent file naming convention, including n_qubit
-        filename = f"ground_state_nsr{nsite_root}_lamb{lamb:.2f}_phimax{phi_max:.3f}.npz"
+        # Old keys omitted qubits per site and rounded both physical parameters.
+        # Use round-trip float representations and leave ambiguous old files alone.
+        filename = (
+            f"ground_state_nsr{nsite_root}_nq{n_qubit}"
+            f"_lamb{float(lamb)!r}_phimax{float(phi_max)!r}.npz"
+        )
         cache_file = cache_dir / filename
 
         # Try to load from cache first
         if cache_file.exists():
             print(f"Loading ground state from cache: {cache_file}")
             try:
-                data = np.load(cache_file)
-                ground_state_vector = data['vector']
-                ground_state_energy = data['energy']
+                with np.load(cache_file) as data:
+                    ground_state_vector = data['vector']
+                    ground_state_energy = float(data['energy'].item())
+                if ground_state_vector.shape != (2 ** (nsite_root ** 2 * n_qubit),):
+                    raise ValueError("Ground state dimension does not match the lattice")
                 print(f"   Cached Ground State Energy: {ground_state_energy:.6f}")
                 return Statevector(ground_state_vector), ground_state_energy
             except Exception as e:
